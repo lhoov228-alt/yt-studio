@@ -1,0 +1,115 @@
+name: render-episode
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "studio/**"
+      - "studio-bootstrap.tar.gz"
+      - "studio.zip"
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack the studio
+        run: |
+          set -e
+          # Either archive is fine. Fail loudly, with the size, if the upload
+          # produced an empty placeholder rather than the real file.
+          if [ -f studio.zip ]; then
+            bytes=$(stat -c%s studio.zip)
+            echo "studio.zip is $bytes bytes"
+            if [ "$bytes" -lt 50000 ]; then
+              echo "::error::studio.zip is only $bytes bytes - the upload was empty or truncated. Re-upload the real archive."
+              exit 1
+            fi
+            unzip -q studio.zip
+          elif [ -f studio-bootstrap.tar.gz ]; then
+            bytes=$(stat -c%s studio-bootstrap.tar.gz)
+            echo "studio-bootstrap.tar.gz is $bytes bytes"
+            if [ "$bytes" -lt 50000 ]; then
+              echo "::error::studio-bootstrap.tar.gz is only $bytes bytes - the upload was empty or truncated. Re-upload the real archive."
+              exit 1
+            fi
+            tar -xzf studio-bootstrap.tar.gz
+          else
+            echo "::error::No archive in the repository root. Upload studio.zip or studio-bootstrap.tar.gz."
+            exit 1
+          fi
+          test -d studio || { echo "::error::The archive did not contain a studio/ directory"; exit 1; }
+          ls -la studio
+          ls studio/scripting
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: System dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          ffmpeg -version | head -1
+
+      - name: Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install kokoro numpy pillow faster-whisper
+
+      - name: Gate the script
+        working-directory: studio
+        run: python3 scripting/validate_episode.py data/episode_01.example.json
+
+      - name: Cards
+        working-directory: studio
+        run: |
+          python3 render_card_pil.py
+          python3 scripting/beats.py
+
+      - name: Voice
+        working-directory: studio
+        env:
+          PIP_BREAK_SYSTEM_PACKAGES: "1"
+        run: python3 scripting/voice.py data/episode_01.example.json --backend kokoro --voice am_adam
+
+      - name: Align captions to the spoken audio
+        working-directory: studio
+        run: |
+          python3 scripting/align.py build/voice/timings.json \
+            --episode data/episode_01.example.json
+
+      - name: Assemble
+        working-directory: studio
+        run: |
+          python3 scripting/assemble.py build/voice/timings.json --out build/assembly/ep01.mp3
+          python3 scripting/sound_design.py
+          python3 scripting/assemble.py build/voice/timings.json --out build/assembly/ep01.mp3 --bed build/sfx/bed.wav
+
+      - name: Picture
+        working-directory: studio
+        run: python3 scripting/picture.py
+
+      - name: Delivery check
+        working-directory: studio
+        run: |
+          python3 scripting/delivery_check.py build/picture/ep01.mp4 \
+            --map build/assembly/assembly.json --expect-video
+
+      - name: Upload the episode
+        uses: actions/upload-artifact@v4
+        with:
+          name: episode-01
+          path: |
+            studio/build/picture/ep01.mp4
+            studio/build/assembly/ep01.mp3
+            studio/build/picture/ep01_contact_sheet.png
+            studio/build/align/words.json
+          retention-days: 30
